@@ -119,25 +119,32 @@ class WizardImportFatturapa(models.TransientModel):
                 % (DatiAnagrafici.Anagrafica.Cognome, partner.lastname)
             )
 
+    def _extract_vat(self, DatiAnagrafici):
+        """Return the VAT number from node DatiAnagrafici.
+
+        Return False when IdFiscaleIVA is missing or its IdCodice is empty
+        (e.g. only blanks, as some suppliers send for the carrier),
+        because a VAT made of the country code alone is not valid
+        and would block the import when creating the partner.
+        """
+        IdFiscaleIVA = DatiAnagrafici.IdFiscaleIVA
+        if not IdFiscaleIVA:
+            return False
+        id_codice = (IdFiscaleIVA.IdCodice or '').strip()
+        if not id_codice:
+            return False
+        # Format Italian VAT ID to always have 11 char
+        # to avoid validation error when creating the given partner
+        if IdFiscaleIVA.IdPaese.upper() == 'IT':
+            id_codice = id_codice.rjust(11, '0')
+        return "%s%s" % (IdFiscaleIVA.IdPaese, id_codice)
+
     def getPartnerBase(self, DatiAnagrafici, supplier=True):
         if not DatiAnagrafici:
             return False
         partner_model = self.env['res.partner']
         cf = DatiAnagrafici.CodiceFiscale or False
-        vat = False
-        if DatiAnagrafici.IdFiscaleIVA:
-            # Format Italian VAT ID to always have 11 char
-            # to avoid validation error when creating the given partner
-            if DatiAnagrafici.IdFiscaleIVA.IdPaese.upper() == 'IT':
-                vat = "%s%s" % (
-                    DatiAnagrafici.IdFiscaleIVA.IdPaese,
-                    DatiAnagrafici.IdFiscaleIVA.IdCodice.rjust(11, '0')
-                )
-            else:
-                vat = "%s%s" % (
-                    DatiAnagrafici.IdFiscaleIVA.IdPaese,
-                    DatiAnagrafici.IdFiscaleIVA.IdCodice
-                )
+        vat = self._extract_vat(DatiAnagrafici)
         partners = partner_model
         if vat:
             partners = partner_model.search([
@@ -147,6 +154,18 @@ class WizardImportFatturapa(models.TransientModel):
             partners = partner_model.search([
                 ('fiscalcode', '=', cf),
             ])
+        if (
+            not partners and not vat and not cf and
+            DatiAnagrafici.Anagrafica.Denominazione
+        ):
+            # No fiscal identifiers at all (e.g. carrier with empty VAT):
+            # reuse a partner without VAT/FC having the same name,
+            # to avoid creating a duplicate at every import
+            partners = partner_model.search([
+                ('name', '=', DatiAnagrafici.Anagrafica.Denominazione),
+                ('vat', '=', False),
+                ('fiscalcode', '=', False),
+            ], limit=1)
         if len(partners) > 1:
             commercial_partner = False
             for partner in partners:

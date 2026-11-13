@@ -412,6 +412,22 @@ class TestFatturaPAXMLValidation(FatturapaCommon):
         invoice = self.invoice_model.browse(invoice_id)
         self.assertEqual(invoice.partner_id.name, "SOCIETA' ALPHA SRL")
 
+    def test_20_xml_import_carrier_empty_vat(self):
+        # Carrier with IdFiscaleIVA present but blank IdCodice:
+        # the import must not fail on VAT validation
+        # and the carrier must not be duplicated at each import
+        res = self.run_wizard('test20c1', 'IT05979361218_015.xml')
+        invoice = self.invoice_model.browse(res.get('domain')[0][2][0])
+        carrier = invoice.carrier_id
+        self.assertEqual(carrier.name, "Vettore senza PIVA")
+        self.assertFalse(carrier.vat)
+        self.assertEqual(carrier.country_id.code, 'IT')
+
+        res = self.run_wizard('test20c2', 'IT05979361218_016.xml')
+        invoice2 = self.invoice_model.browse(res.get('domain')[0][2][0])
+        self.assertNotEqual(invoice, invoice2)
+        self.assertEqual(invoice2.carrier_id, carrier)
+
     def test_21_xml_import(self):
         supplier = self.env['res.partner'].search(
             [('vat', '=', 'IT02780790107')])[0]
