@@ -8,6 +8,8 @@ from odoo import api, fields, models
 from odoo.exceptions import Warning as UserError
 from odoo.tools.translate import _
 
+import logging
+_logger = logging.getLogger(__name__)
 
 class AccountInvoiceLine(models.Model):
     _inherit = "account.invoice.line"
@@ -192,7 +194,7 @@ class AccountInvoice(models.Model):
             'account_id': journal.default_credit_account_id.id,
             }
 
-    def rc_debit_line_vals(self, amount=None):
+    def rc_debit_line_vals(self, amount=None): ####
         credit = debit = 0.0
 
         if self.type == 'in_invoice':
@@ -290,14 +292,27 @@ class AccountInvoice(models.Model):
                 break
         return payment_debit_line
 
+    # def partially_reconcile_supplier_invoice(self, rc_payment):
+    #     move_line_model = self.env['account.move.line']
+    #     payment_debit_line = self._get_payment_line(rc_payment, "payable")
+    #     if payment_debit_line:
+    #         inv_lines_to_rec = move_line_model.browse(
+    #             [self.get_inv_line_to_reconcile().id,
+    #                 payment_debit_line.id])
+    #         inv_lines_to_rec.reconcile()
+
     def partially_reconcile_supplier_invoice(self, rc_payment):
-        move_line_model = self.env['account.move.line']
-        payment_debit_line = self._get_payment_line(rc_payment, "payable")
-        if payment_debit_line:
-            inv_lines_to_rec = move_line_model.browse(
-                [self.get_inv_line_to_reconcile().id,
-                    payment_debit_line.id])
-            inv_lines_to_rec.reconcile()
+        installments = self.move_id.line_ids.filtered(
+            lambda l: l.account_id.internal_type == 'payable')
+        rc_lines = rc_payment.line_ids.filtered(
+            lambda l: l.account_id.internal_type == 'payable') # le righe del giroconto sul conto fornitori
+
+        for installment in installments:
+            rc_line = rc_lines.filtered(
+                lambda l: l.date_maturity == installment.date_maturity) # la riga con la stessa scadenza della rata
+            if rc_line:  # nessuna riga con quella scadenza: niente da abbinare
+                (installment | rc_line).reconcile() # 4. abbina la coppia
+
 
     def reconcile_rc_invoice(self):
         rc_type = self.fiscal_position_id.rc_type_id
@@ -305,18 +320,59 @@ class AccountInvoice(models.Model):
         rc_payment_data = self.rc_payment_vals(rc_type)
         payment_credit_line_data = self.rc_credit_line_vals(
             rc_type.payment_journal_id)
-        payment_debit_line_data = self.rc_debit_line_vals()
+
         rc_invoice = self.rc_self_invoice_id
         rc_payment_credit_line_data = self.rc_payment_credit_line_vals(
             rc_invoice)
         rc_payment_debit_line_data = self.rc_payment_debit_line_vals(
             rc_invoice, rc_type.payment_journal_id)
+
+
+        # sulla fattura prendi la registrazione contabile e conti le righe
+        # di tipo payable (che sono le scadenze)
+        installments = self.move_id.line_ids.filtered(
+            lambda l: l.account_id.internal_type == 'payable')
+        # for installment in installments:
+        #     _logger.info(
+        #         "Rata id = %s scadenza = %s credit = %s",
+        #         installment.id, installment.date_maturity, installment.credit)
+
+        # le rate stanno in avere (credit) nelle fatture fornitore,
+        # in dare (debit) nelle note di credito fornitore
+        field = 'credit' if self.type == 'in_invoice' else 'debit'
+
+        total = 0
+        for installment in installments:
+            total += installment[field]
+
+        # NB: il totale serve solo ed esclusivamente per calcolare il "peso" della rata
+        # per calcolare quanta proporzione di iva c'è su quella rata
+
+        total_vat = self.compute_rc_amount_tax()
+        remaining = total_vat
+
+        debit_lines = []
+
+        for installment in installments:
+            if installment == installments[-1]: # sono all'ultima rata?
+                vat_installment = remaining # ultima rata: prende quello che avanza
+            else:
+                vat_installment = self.company_currency_id.round(
+                    total_vat * installment[field] / total)
+
+            vals = self.rc_debit_line_vals(vat_installment)
+            vals['date_maturity'] = installment.date_maturity
+            debit_lines.append(vals)
+
+            remaining -= vat_installment
+
         rc_payment_data['line_ids'] = [
-            (0, 0, payment_debit_line_data),
+            (0, 0, vals) for vals in debit_lines] + [
             (0, 0, payment_credit_line_data),
             (0, 0, rc_payment_debit_line_data),
             (0, 0, rc_payment_credit_line_data),
         ]
+
         rc_payment = move_model.create(rc_payment_data)
 
         move_line_model = self.env['account.move.line']
