@@ -194,17 +194,13 @@ class AccountInvoice(models.Model):
 
     def rc_debit_line_vals(self, amount=None):
         credit = debit = 0.0
+        if amount is None:
+            amount = self.compute_rc_amount_tax()
 
         if self.type == 'in_invoice':
-            if amount:
-                debit = amount
-            else:
-                debit = self.compute_rc_amount_tax()
+            debit = amount
         else:
-            if amount:
-                credit = amount
-            else:
-                credit = self.compute_rc_amount_tax()
+            credit = amount
         return {
             'name': self.number,
             'debit': debit,
@@ -290,14 +286,78 @@ class AccountInvoice(models.Model):
                 break
         return payment_debit_line
 
+    def _get_rc_installments(self):
+        """Return the installments (payable lines) of the invoice move
+        that carry an amount due, ordered by id."""
+        self.ensure_one()
+        sign = -1 if self.type == 'in_invoice' else 1
+        return self.move_id.line_ids.filtered(
+            lambda line: line.account_id.internal_type == 'payable'
+            and sign * line.balance > 0
+        ).sorted('id')
+
+    def _get_rc_installment_amounts(self):
+        """Split the RC VAT amount among the invoice installments,
+        proportionally to the installment amounts.
+
+        Shares are computed by rounding the cumulated amounts, so that each
+        share is never negative and the shares always sum exactly
+        to the RC VAT amount, whatever the number of installments.
+
+        :return: list of (installment, amount) tuples;
+            installments with a zero share are left out
+        """
+        self.ensure_one()
+        currency = self.company_currency_id
+        rc_amount = self.compute_rc_amount_tax()
+        if currency.is_zero(rc_amount):
+            return []
+
+        installments = self._get_rc_installments()
+        if not installments:
+            raise UserError(_(
+                "Invoice %s has no payable line "
+                "to reconcile the reverse charge VAT with."
+            ) % (self.number or self.display_name))
+
+        sign = -1 if self.type == 'in_invoice' else 1
+        total = sum(sign * line.balance for line in installments)
+        installment_amounts = []
+        cumulated = allocated = 0.0
+        for installment in installments:
+            cumulated += sign * installment.balance
+            if installment == installments[-1]:
+                target = rc_amount
+            else:
+                target = currency.round(rc_amount * cumulated / total)
+            amount = currency.round(target - allocated)
+            allocated = target
+            if not currency.is_zero(amount):
+                installment_amounts.append((installment, amount))
+        return installment_amounts
+
     def partially_reconcile_supplier_invoice(self, rc_payment):
-        move_line_model = self.env['account.move.line']
-        payment_debit_line = self._get_payment_line(rc_payment, "payable")
-        if payment_debit_line:
-            inv_lines_to_rec = move_line_model.browse(
-                [self.get_inv_line_to_reconcile().id,
-                    payment_debit_line.id])
-            inv_lines_to_rec.reconcile()
+        """Reconcile each installment of the supplier invoice
+        with the RC payment line holding its share of the RC VAT.
+
+        RC payment lines are created by `reconcile_rc_invoice`
+        in the same order as the installments
+        returned by `_get_rc_installment_amounts`."""
+        installments = self.env['account.move.line'].concat(*[
+            installment
+            for installment, _amount in self._get_rc_installment_amounts()
+        ])
+        payment_lines = rc_payment.line_ids.filtered(
+            lambda line: line.account_id in installments.mapped('account_id')
+            and line.partner_id in installments.mapped('partner_id')
+        ).sorted('id')
+        if len(installments) != len(payment_lines):
+            raise UserError(_(
+                "Invoice %s: the reverse charge payment lines "
+                "do not match the invoice installments."
+            ) % (self.number or self.display_name))
+        for installment, payment_line in zip(installments, payment_lines):
+            (installment | payment_line).reconcile()
 
     def reconcile_rc_invoice(self):
         rc_type = self.fiscal_position_id.rc_type_id
@@ -305,14 +365,23 @@ class AccountInvoice(models.Model):
         rc_payment_data = self.rc_payment_vals(rc_type)
         payment_credit_line_data = self.rc_credit_line_vals(
             rc_type.payment_journal_id)
-        payment_debit_line_data = self.rc_debit_line_vals()
+        payment_debit_lines_data = []
+        for installment, amount in self._get_rc_installment_amounts():
+            line_data = self.rc_debit_line_vals(amount)
+            line_data.update({
+                'account_id': installment.account_id.id,
+                'partner_id': installment.partner_id.id,
+                'date_maturity': installment.date_maturity,
+            })
+            payment_debit_lines_data.append(line_data)
         rc_invoice = self.rc_self_invoice_id
         rc_payment_credit_line_data = self.rc_payment_credit_line_vals(
             rc_invoice)
         rc_payment_debit_line_data = self.rc_payment_debit_line_vals(
             rc_invoice, rc_type.payment_journal_id)
         rc_payment_data['line_ids'] = [
-            (0, 0, payment_debit_line_data),
+            (0, 0, line_data) for line_data in payment_debit_lines_data
+        ] + [
             (0, 0, payment_credit_line_data),
             (0, 0, rc_payment_debit_line_data),
             (0, 0, rc_payment_credit_line_data),
@@ -465,27 +534,10 @@ class AccountInvoice(models.Model):
             payment_move = inv.rc_self_invoice_id.payment_move_line_ids[0].\
                 move_id
 
-            # remove move reconcile related to the supplier invoice
-            move = inv.move_id
-            rec_partial = move.mapped('line_ids').filtered(
-                'matched_debit_ids').mapped('matched_debit_ids')
-            rec_partial_lines = (
-                rec_partial.mapped('credit_move_id') |
-                rec_partial.mapped('debit_move_id')
-            )
-            rec_partial_lines.remove_move_reconcile()
-
-            # also remove full reconcile, in case of with_supplier_self_invoice
-            rec_partial_lines = move.mapped('line_ids').filtered(
-                'full_reconcile_id'
-            ).mapped('full_reconcile_id.reconciled_line_ids')
-            rec_partial_lines.remove_move_reconcile()
-            # remove move reconcile related to the self invoice
-            move = inv.rc_self_invoice_id.move_id
-            rec_lines = move.mapped('line_ids').filtered(
-                'full_reconcile_id'
-            ).mapped('full_reconcile_id.reconciled_line_ids')
-            rec_lines.remove_move_reconcile()
+            # remove every reconciliation of the RC payment:
+            # with the supplier invoice installments (partial or full,
+            # in debit or credit) and with the self invoice
+            payment_move.line_ids.remove_move_reconcile()
             # invalidate and delete the payment move generated
             # by the self invoice creation
             payment_move.button_cancel()
