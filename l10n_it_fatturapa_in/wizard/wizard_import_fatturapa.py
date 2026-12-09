@@ -346,8 +346,10 @@ class WizardImportFatturapa(models.TransientModel):
         account_tax_model = self.env['account.tax']
         # check if a default tax exists and generate def_purchase_tax object
         ir_values = self.env['ir.values']
+        # ir.settings keeps one dict per model and the key is missing until a
+        # default purchase tax is saved, so don't index it directly
         supplier_taxes_ids = ir_values.get_defaults_dict(
-            'product.template')['supplier_taxes_id']
+            'product.template').get('supplier_taxes_id')
         def_purchase_tax = False
         if supplier_taxes_ids:
             def_purchase_tax = account_tax_model.browse(supplier_taxes_ids)[0]
